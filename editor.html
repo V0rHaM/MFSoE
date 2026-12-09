@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Футсвитчер</title>
+<style>
+:root{--bg:#f2f3f5;--card:#fff;--fg:#16181d;--dim:#6e7480;--acc:#006edc;--bar:#d7dbe2;--line:#d3d7de}
+@media(prefers-color-scheme:dark){:root{--bg:#16181d;--card:#242932;--fg:#e8eaee;--dim:#8a909c;--acc:#2f9bff;--bar:#12141a;--line:#363c48}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;max-width:480px}
+h1{font-size:20px;margin:0 0 12px}
+.card{background:var(--card);border-radius:12px;padding:14px 16px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:4px 0}.row>span:first-child{color:var(--dim)}
+.bar{height:8px;border-radius:4px;background:var(--bar);margin:2px 0 10px}.bar i{display:block;height:8px;border-radius:4px;background:var(--acc)}
+button,select{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+button.main{background:var(--acc);color:#fff;border-color:var(--acc)}
+button+button{margin-left:8px}
+small{color:var(--dim);display:block;margin-top:6px}
+.hide{display:none}
+.rule{padding:10px 0;border-top:1px solid var(--line)}.rule:first-of-type{border-top:0}
+.rule b{display:block;margin-bottom:6px;font-weight:600}
+.fields{display:flex;flex-wrap:wrap;gap:8px}
+.fields label{display:flex;flex-direction:column;font-size:12px;color:var(--dim);gap:2px}
+.fields input{width:64px;font:inherit;font-size:16px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 8px}
+.fields select{font-size:16px}
+.bad{border-color:#d33!important}
+.actions{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+.actions button+button{margin-left:0}
+button:disabled{opacity:.45}
+</style></head><body>
+<h1 id="name">Футсвитчер</h1>
+
+<div class="card">
+ <div class="row"><span>Связь</span><span id="status">нет подключения</span></div>
+ <small id="ver"></small>
+ <div id="connect" style="margin-top:8px">
+  <button class="main hide" id="btnUsb">Подключить по USB</button>
+  <small id="hint"></small>
+ </div>
+</div>
+
+<div id="device" class="hide">
+ <div class="card" id="info"></div>
+ <div class="card"><div id="pots"></div></div>
+ <div class="card">
+  <div class="row"><span>Тема экрана</span><select id="theme"><option value="0">Тёмная</option><option value="1">Светлая</option></select></div>
+  <div class="row"><span>Язык экрана</span><select id="lang"><option value="0">English</option><option value="1">Русский</option></select></div>
+ </div>
+ <div class="card hide" id="mapCard">
+  <h1 style="font-size:17px">Раскладка</h1>
+  <div id="rules"></div>
+  <div class="actions">
+   <button class="main" id="btnSave" disabled>Сохранить</button>
+   <button id="btnReset">Сбросить к стандартной</button>
+  </div>
+  <small id="mapMsg"></small>
+ </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const asciiJson=o=>JSON.stringify(o).replace(/[\u0080-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+let tr=null,timer=null,info={name:'Футсвитчер',fw:'?',cc:1},fails=0;
+
+// ---- transports: both implement request(obj) -> Promise(reply object) ----
+class WifiTransport{
+ constructor(base){this.base=base;this.label='Wi-Fi';}
+ async request(o){
+  const r=await fetch(this.base+'/api',{method:'POST',body:asciiJson(o),cache:'no-store'});
+  return r.json();
+ }
+}
+class MidiTransport{
+ constructor(inp,out){
+  this.inp=inp;this.out=out;this.label='USB';this.buf=[];this.on=false;this.wait=null;this.seq=0;this.chain=Promise.resolve();
+  inp.onmidimessage=e=>this.onData(e.data);
+ }
+ onData(d){
+  for(const b of d){
+   if(b>=0xF8)continue;
+   if(b===0xF0){this.buf=[];this.on=true;continue;}
+   if(!this.on)continue;
+   if(b===0xF7){
+    this.on=false;const a=this.buf;this.buf=[];
+    if(a[0]===0x7D&&this.wait){
+     const txt=String.fromCharCode(...a.slice(1));
+     let v;
+     try{v=JSON.parse(txt);}catch(e){console.warn('bad reply',txt);const w=this.wait;this.wait=null;w.err(new Error('битый ответ: '+txt.slice(0,40)));continue;}
+     // a late reply of an earlier request (one that already timed out) must not be taken for this one
+     if(v.id!==undefined&&v.id!==this.wait.id){console.warn('stale reply ignored',txt);continue;}
+     const w=this.wait;this.wait=null;w.ok(v);
+    }
+    continue;
+   }
+   if(b&0x80){this.on=false;continue;}
+   this.buf.push(b);
+  }
+ }
+ request(o){
+  const run=()=>new Promise((ok,err)=>{
+   const t=setTimeout(()=>{this.wait=null;err(new Error('нет ответа'));},1500);
+   const id=++this.seq;
+   this.wait={id,ok:v=>{clearTimeout(t);ok(v);},err:e=>{clearTimeout(t);err(e);}};
+   const txt=asciiJson({...o,id});
+   this.out.send([0xF0,0x7D,...Array.from(txt,c=>c.charCodeAt(0)),0xF7]);
+  });
+  const p=this.chain.then(run);
+  this.chain=p.catch(()=>{});
+  return p;
+ }
+ close(){this.inp.onmidimessage=null;}
+}
+
+// ---- connecting ----
+function setStatus(t){$('status').textContent=t;}
+async function use(t){
+ tr=t;fails=0;
+ try{info=await t.request({cmd:'info'});}catch(e){lost('info: '+e.message);return;}
+ setStatus('подключено: '+t.label);
+ $('name').textContent=info.name;
+ $('connect').classList.add('hide');$('device').classList.remove('hide');
+ poll();
+ if(info.map)loadMap();
+}
+function lost(why){
+ if(tr&&tr.close)tr.close();
+ tr=null;clearTimeout(timer);
+ setStatus('связь потеряна'+(why?' ('+why+')':''));
+ $('device').classList.add('hide');$('connect').classList.remove('hide');
+ $('mapCard').classList.add('hide');
+}
+async function connectUsb(){
+ setStatus('ищу устройство…');
+ let acc;
+ try{acc=await navigator.requestMIDIAccess({sysex:true});}
+ catch(e){setStatus('доступ к MIDI не разрешён');return;}
+ const outs=[...acc.outputs.values()],ins=[...acc.inputs.values()];
+ const pairs=[];
+ for(const o of outs){const i=ins.find(x=>x.name===o.name);if(i)pairs.push([i,o]);}      // same name first
+ for(const o of outs)for(const i of ins)if(!pairs.some(p=>p[0]===i&&p[1]===o))pairs.push([i,o]);
+ for(const [i,o] of pairs){
+  const t=new MidiTransport(i,o);
+  try{const r=await t.request({cmd:'ping'});if(r&&r.ok){use(t);return;}}catch(e){}
+  t.close();
+ }
+ setStatus('устройство не найдено');
+ $('hint').textContent='Проверьте кабель и закройте программы, которые занимают MIDI-порт (DAW).';
+}
+async function connectWifi(base){
+ setStatus('подключаюсь…');
+ const t=new WifiTransport(base);
+ try{const r=await t.request({cmd:'ping'});if(r&&r.ok){use(t);return;}}catch(e){}
+ setStatus('нет ответа');
+ $('hint').textContent='Подключитесь к сети Wi-Fi устройства (имя и пароль на его экране: Меню - Wi-Fi).';
+}
+
+// ---- live view ----
+function render(s){
+ const t=s.up,up=t>=3600?Math.floor(t/3600)+' ч '+Math.floor(t/60%60)+' мин':Math.floor(t/60)+' мин '+t%60+' с';
+ $('info').innerHTML=
+  '<div class="row"><span>Прошивка</span><span>'+info.fw+'</span></div>'+
+  '<div class="row"><span>Работает</span><span>'+up+'</span></div>'+
+  '<div class="row"><span>BLE</span><span>'+(s.ble?'подключён':'ожидание')+'</span></div>'+
+  '<div class="row"><span>Wi-Fi</span><span>'+(s.wifi?'включён':'выключен')+'</span></div>';
+ $('pots').innerHTML=s.pots.map((v,i)=>'<div class="row"><span>CC'+(info.cc+i)+'</span><span>'+v+'</span></div><div class="bar"><i style="width:'+(v*100/127)+'%"></i></div>').join('');
+ for(const id of ['theme','lang'])if(document.activeElement!==$(id))$(id).value=s[id];
+}
+// One failed request is tolerated (a busy port, a slow reply); three in a row mean the link is gone.
+async function poll(){
+ if(!tr)return;
+ let s;
+ try{s=await tr.request({cmd:'state'});fails=0;}
+ catch(e){
+  if(++fails>=3){lost(e.message);return;}
+  timer=setTimeout(poll,500);return;
+ }
+ try{render(s);}catch(e){console.error(e);setStatus('ошибка отображения: '+e.message);}
+ timer=setTimeout(poll,300);
+}
+for(const id of ['theme','lang'])$(id).onchange=async()=>{
+ try{render(await tr.request({cmd:'set',[id]:+$(id).value}));}catch(e){setStatus('не удалось сохранить: '+e.message);}
+};
+
+// ---- mapping editor ----
+// rules[i] mirrors rule i on the device. Changes go to the device on "Сохранить" (applied at once, then written to flash).
+let rules=[],dirty=new Set();
+const MSG=['Нота','CC (контроллер)','Смена программы'];
+const mapMsg=t=>{$('mapMsg').textContent=t||'';};
+function ruleTitle(r){
+ const n=r.idx+1,what=r.kind===0?'Кнопка '+n:'Потенциометр '+n;
+ return r.mod===0?what:'Модуль '+r.mod+', '+what.toLowerCase();
+}
+function drawRules(){
+ $('rules').innerHTML=rules.map((r,i)=>{
+  const types=r.kind===1?[1]:[0,1,2];     // a knob can only send CC
+  const opts=types.map(t=>'<option value="'+t+'"'+(t===r.msg?' selected':'')+'>'+MSG[t]+'</option>').join('');
+  const numLabel=r.msg===0?'Нота':r.msg===1?'CC №':'Программа';
+  return '<div class="rule"><b>'+ruleTitle(r)+'</b><div class="fields">'+
+   '<label>Тип<select data-i="'+i+'" data-f="msg"'+(types.length===1?' disabled':'')+'>'+opts+'</select></label>'+
+   '<label>Канал<input type="number" min="1" max="16" data-i="'+i+'" data-f="ch" value="'+r.ch+'"></label>'+
+   '<label>'+numLabel+'<input type="number" min="0" max="127" data-i="'+i+'" data-f="num" value="'+r.num+'"></label>'+
+   (r.msg===0?'<label>Сила<input type="number" min="1" max="127" data-i="'+i+'" data-f="vel" value="'+r.vel+'"></label>':'')+
+   '</div></div>';
+ }).join('');
+}
+function refreshSave(){
+ const bad=document.querySelectorAll('#rules .bad').length>0;
+ $('btnSave').disabled=dirty.size===0||bad;
+}
+$('rules').addEventListener('change',e=>{
+ const el=e.target,i=+el.dataset.i,f=el.dataset.f;
+ if(!f)return;
+ const r=rules[i],v=+el.value,lim={ch:[1,16],num:[0,127],vel:[1,127],msg:[0,2]}[f];
+ if(el.value===''||!Number.isInteger(v)||v<lim[0]||v>lim[1]){el.classList.add('bad');refreshSave();return;}
+ el.classList.remove('bad');
+ r[f]=v;dirty.add(i);
+ if(f==='msg'){drawRules();}          // labels and the velocity field depend on the type
+ mapMsg('Есть несохранённые изменения');
+ refreshSave();
+});
+async function loadMap(){
+ rules=[];dirty.clear();$('mapCard').classList.remove('hide');mapMsg('Загружаю раскладку…');
+ try{
+  let n=1;
+  for(let i=0;i<n;i++){
+   const r=await tr.request({cmd:'map_get',i});
+   if(!r.ok)throw new Error(r.err||'ошибка');
+   n=r.n;rules.push(r);
+  }
+ }catch(e){mapMsg('Не удалось загрузить раскладку: '+e.message);return;}
+ drawRules();refreshSave();mapMsg('');
+}
+$('btnSave').onclick=async()=>{
+ $('btnSave').disabled=true;mapMsg('Сохраняю…');
+ try{
+  for(const i of [...dirty]){
+   const r=rules[i],a=await tr.request({cmd:'map_set',i,msg:r.msg,ch:r.ch,num:r.num,vel:r.vel});
+   if(!a.ok)throw new Error(ruleTitle(r)+': '+(a.err||'ошибка'));
+   rules[i]=a;dirty.delete(i);
+  }
+  const s=await tr.request({cmd:'map_save'});
+  if(!s.ok)throw new Error(s.err||'ошибка записи');
+  drawRules();mapMsg('Сохранено в устройстве');
+ }catch(e){mapMsg('Не удалось сохранить: '+e.message);}
+ refreshSave();
+};
+$('btnReset').onclick=async()=>{
+ if(!confirm('Вернуть стандартную раскладку? Сохранённые настройки будут стёрты.'))return;
+ try{await tr.request({cmd:'map_reset'});await loadMap();mapMsg('Стандартная раскладка восстановлена');}
+ catch(e){mapMsg('Не удалось сбросить: '+e.message);}
+};
+
+// ---- start ----
+const PAGE_VERSION='0.3 map-ids';          // bump on every change: shows which copy of the page the browser really loaded
+$('ver').textContent='Страница: '+PAGE_VERSION;
+addEventListener('pagehide',()=>{try{if(tr&&tr.close)tr.close();}catch(e){}});   // let go of the MIDI port when the page is reloaded or closed
+$('btnUsb').onclick=connectUsb;
+if(location.protocol==='http:'){            // opened from the device itself: Wi-Fi, no buttons needed
+ connectWifi('');
+}else{
+ if(navigator.requestMIDIAccess&&window.isSecureContext)$('btnUsb').classList.remove('hide');
+ else $('hint').textContent='USB требует браузер с Web MIDI (Chrome, Edge, Firefox на компьютере или Android).';
+ $('hint').textContent+=' Для работы по Wi-Fi откройте адрес, который показан на экране устройства (Меню - Wi-Fi).';
+}
+</script></body></html>
